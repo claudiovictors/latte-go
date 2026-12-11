@@ -6,7 +6,10 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
+	"log"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
@@ -14,23 +17,64 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	latte "github.com/claudiovictors/latte-go"
 )
 
+// --- helpers ---
+
+// do sends a request through the app and returns the recorder.
+func do(app *latte.App, method, path string, body io.Reader, headers ...string) *httptest.ResponseRecorder {
+	req := httptest.NewRequest(method, path, body)
+	for i := 0; i+1 < len(headers); i += 2 {
+		req.Header.Set(headers[i], headers[i+1])
+	}
+	rec := httptest.NewRecorder()
+	app.ServeHTTP(rec, req)
+	return rec
+}
+
+// quietLogs hides the standard logger output (e.g. expected panic stack traces) for one test.
+func quietLogs(t *testing.T) {
+	t.Helper()
+	prev := log.Writer()
+	log.SetOutput(io.Discard)
+	t.Cleanup(func() { log.SetOutput(prev) })
+}
+
+// expectPanic fails the test unless fn panics with a message containing want.
+func expectPanic(t *testing.T, want string, fn func()) {
+	t.Helper()
+	defer func() {
+		rec := recover()
+		if rec == nil {
+			t.Fatalf("expected panic containing %q, got none", want)
+		}
+		if msg := fmt.Sprint(rec); !strings.Contains(msg, want) {
+			t.Fatalf("panic = %q, want substring %q", msg, want)
+		}
+	}()
+	fn()
+}
+
+func newApp() *latte.App {
+	return latte.New(latte.Config{DisableBanner: true})
+}
+
+// --- routing ---
+
 func TestRoutingAndParams(t *testing.T) {
-	app := latte.New(latte.Config{DisableBanner: true})
+	app := newApp()
 
 	app.GET("/", func(ctx *latte.Ctx) {
 		_ = ctx.JSON(http.StatusOK, latte.Map{"ok": true})
 	})
-
 	app.GET("/users/me", func(ctx *latte.Ctx) {
 		_ = ctx.JSON(latte.Map{"route": "static-me"})
 	})
-
 	app.GET("/users/:id", func(ctx *latte.Ctx) {
 		id := ctx.ParamInt("id")
 		if id <= 0 {
@@ -39,7 +83,6 @@ func TestRoutingAndParams(t *testing.T) {
 		}
 		_ = ctx.JSON(latte.Map{"id": id, "raw": ctx.Param("id")})
 	})
-
 	app.GET("/users/:id/score/:val", func(ctx *latte.Ctx) {
 		_ = ctx.JSON(latte.Map{
 			"id":    ctx.ParamInt("id"),
@@ -67,18 +110,17 @@ func TestRoutingAndParams(t *testing.T) {
 		{"/", 200, `{"ok":true}`},
 		{"/users/me", 200, `{"route":"static-me"}`},
 		{"/users/42", 200, `"id":42`},
+		{"/users/42/", 200, `"id":42`}, // trailing slash is normalized
 		{"/users/abc", 404, `"message":"user not found"`},
 		{"/users/7/score/9.5", 200, `"score":9.5`},
 		{"/users/admin/dashboard", 200, `admin-dashboard`},
 		{"/users/admin/edit", 200, `edit-admin`},
 		{"/files/css/app.css", 200, `css/app.css`},
+		{"/nope", 404, `"error":"route not found"`},
 	}
 
 	for _, tc := range cases {
-		req := httptest.NewRequest(http.MethodGet, tc.path, nil)
-		rec := httptest.NewRecorder()
-		app.ServeHTTP(rec, req)
-
+		rec := do(app, http.MethodGet, tc.path, nil)
 		if rec.Code != tc.status {
 			t.Fatalf("GET %s: status = %d, want %d (body: %s)", tc.path, rec.Code, tc.status, rec.Body.String())
 		}
@@ -88,8 +130,76 @@ func TestRoutingAndParams(t *testing.T) {
 	}
 }
 
+func TestStrictRouting(t *testing.T) {
+	app := latte.New(latte.Config{DisableBanner: true, StrictRouting: true})
+	app.GET("/users", func(ctx *latte.Ctx) { _ = ctx.Text("users") })
+
+	if rec := do(app, http.MethodGet, "/users", nil); rec.Code != 200 {
+		t.Fatalf("/users: got %d", rec.Code)
+	}
+	if rec := do(app, http.MethodGet, "/users/", nil); rec.Code != 404 {
+		t.Fatalf("/users/ with StrictRouting: got %d, want 404", rec.Code)
+	}
+}
+
+func TestManyParamsBeyondInlineLimit(t *testing.T) {
+	app := newApp()
+
+	// 18 params: the last two go to the overflow slice instead of the inline array.
+	var pattern, path strings.Builder
+	for i := 1; i <= 18; i++ {
+		fmt.Fprintf(&pattern, "/:p%d", i)
+		fmt.Fprintf(&path, "/v%d", i)
+	}
+	app.GET(pattern.String(), func(ctx *latte.Ctx) {
+		_ = ctx.Text(ctx.Param("p1") + "," + ctx.Param("p17") + "," + ctx.Param("p18"))
+	})
+
+	rec := do(app, http.MethodGet, path.String(), nil)
+	if rec.Body.String() != "v1,v17,v18" {
+		t.Fatalf("overflow params: got %q", rec.Body.String())
+	}
+}
+
+func TestRouteConflictsPanic(t *testing.T) {
+	h := func(ctx *latte.Ctx) {}
+
+	expectPanic(t, "duplicate route", func() {
+		app := newApp()
+		app.GET("/users/:id", h)
+		app.GET("/users/:id", h)
+	})
+
+	expectPanic(t, "uses param :name", func() {
+		app := newApp()
+		app.GET("/users/:id", h)
+		app.GET("/users/:name/posts", h)
+	})
+
+	// Same path under different methods is fine.
+	app := newApp()
+	app.GET("/items", h)
+	app.POST("/items", h)
+}
+
+func TestRoutesInfo(t *testing.T) {
+	app := newApp()
+	app.GET("/a", func(ctx *latte.Ctx) {}).Name("route-a")
+	app.POST("/b", func(ctx *latte.Ctx) {})
+
+	routes := app.Routes()
+	if len(routes) != 2 {
+		t.Fatalf("Routes() len = %d, want 2", len(routes))
+	}
+	if routes[0].Method != "GET" || routes[0].Pattern != "/a" || routes[0].Name != "route-a" {
+		t.Fatalf("unexpected route info: %+v", routes[0])
+	}
+}
+
+// --- methods & webhooks ---
+
 func TestHTTPMethodsAndWebhook(t *testing.T) {
-	app := latte.New(latte.Config{DisableBanner: true})
+	app := newApp()
 
 	app.POST("/items", func(ctx *latte.Ctx) { _ = ctx.Send(201, "POST") })
 	app.PUT("/items", func(ctx *latte.Ctx) { _ = ctx.Send("PUT") })
@@ -105,48 +215,47 @@ func TestHTTPMethodsAndWebhook(t *testing.T) {
 	})
 
 	for _, m := range []string{"POST", "PUT", "DELETE", "PATCH", "OPTIONS"} {
-		req := httptest.NewRequest(m, "/items", nil)
-		rec := httptest.NewRecorder()
-		app.ServeHTTP(rec, req)
-		if rec.Body.String() != m {
+		if rec := do(app, m, "/items", nil); rec.Body.String() != m {
 			t.Fatalf("%s /items: got %q", m, rec.Body.String())
 		}
 	}
+	if rec := do(app, http.MethodHead, "/items", nil); rec.Code != 204 {
+		t.Fatalf("HEAD /items: got %d, want 204", rec.Code)
+	}
 
-	// ANY check
 	for _, m := range []string{"GET", "POST", "PATCH"} {
-		req := httptest.NewRequest(m, "/ping", nil)
-		rec := httptest.NewRecorder()
-		app.ServeHTTP(rec, req)
-		if rec.Body.String() != m {
+		if rec := do(app, m, "/ping", nil); rec.Body.String() != m {
 			t.Fatalf("%s /ping: got %q", m, rec.Body.String())
 		}
 	}
 
-	// WEBHOOK HMAC verification
 	payload := []byte(`{"event":"invoice.paid"}`)
 	mac := hmac.New(sha256.New, []byte(secret))
 	mac.Write(payload)
 	sig := "sha256=" + hex.EncodeToString(mac.Sum(nil))
 
-	reqBad := httptest.NewRequest(http.MethodPost, "/hooks/stripe", bytes.NewReader(payload))
-	recBad := httptest.NewRecorder()
-	app.ServeHTTP(recBad, reqBad)
-	if recBad.Code != http.StatusUnauthorized {
-		t.Fatalf("expected 401 without signature, got %d", recBad.Code)
+	if rec := do(app, http.MethodPost, "/hooks/stripe", bytes.NewReader(payload)); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 without signature, got %d", rec.Code)
+	}
+	if rec := do(app, http.MethodPost, "/hooks/stripe", bytes.NewReader(payload),
+		"X-Hub-Signature-256", "sha256=deadbeef"); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 with wrong signature, got %d", rec.Code)
 	}
 
-	reqOK := httptest.NewRequest(http.MethodPost, "/hooks/stripe", bytes.NewReader(payload))
-	reqOK.Header.Set("X-Hub-Signature-256", sig)
-	recOK := httptest.NewRecorder()
-	app.ServeHTTP(recOK, reqOK)
-	if recOK.Code != http.StatusOK {
-		t.Fatalf("expected 200 with valid HMAC, got %d (%s)", recOK.Code, recOK.Body.String())
+	rec := do(app, http.MethodPost, "/hooks/stripe", bytes.NewReader(payload), "X-Hub-Signature-256", sig)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 with valid HMAC, got %d (%s)", rec.Code, rec.Body.String())
+	}
+	// The handler can still read the body after the middleware consumed it.
+	if !strings.Contains(rec.Body.String(), `invoice.paid`) {
+		t.Fatalf("webhook body not available to handler: %s", rec.Body.String())
 	}
 }
 
+// --- middleware ---
+
 func TestMiddlewarePatterns(t *testing.T) {
-	app := latte.New(latte.Config{DisableBanner: true})
+	app := newApp()
 
 	var order []string
 	app.Use(func(ctx *latte.Ctx) {
@@ -182,43 +291,266 @@ func TestMiddlewarePatterns(t *testing.T) {
 		_ = ctx.Text("api:" + ctx.GetString("user"))
 	})
 
-	// Unauthorized request
-	req := httptest.NewRequest(http.MethodGet, "/dashboard", nil)
-	rec := httptest.NewRecorder()
-	app.ServeHTTP(rec, req)
-	if rec.Code != 401 {
+	if rec := do(app, http.MethodGet, "/dashboard", nil); rec.Code != 401 {
 		t.Fatalf("expected 401, got %d", rec.Code)
 	}
 
-	// Authorized request
 	order = nil
-	req = httptest.NewRequest(http.MethodGet, "/dashboard", nil)
-	req.Header.Set("Authorization", "Bearer ok")
-	rec = httptest.NewRecorder()
-	app.ServeHTTP(rec, req)
+	rec := do(app, http.MethodGet, "/dashboard", nil, "Authorization", "Bearer ok")
 	if rec.Code != 200 || !strings.Contains(rec.Body.String(), `"user":"claudio"`) {
 		t.Fatalf("unexpected /dashboard response: %d %s", rec.Code, rec.Body.String())
 	}
-	wantOrder := "global-before,auth,dashboard,global-after"
-	if strings.Join(order, ",") != wantOrder {
-		t.Fatalf("middleware order = %v, want %s", order, wantOrder)
+	if got, want := strings.Join(order, ","), "global-before,auth,dashboard,global-after"; got != want {
+		t.Fatalf("middleware order = %s, want %s", got, want)
 	}
 
-	// Route .Use() and Group
-	for _, tc := range []struct {
-		path string
-		want string
-	}{
+	for _, tc := range []struct{ path, want string }{
 		{"/profile", "claudio"},
 		{"/api/me", "api:claudio"},
 	} {
-		req := httptest.NewRequest(http.MethodGet, tc.path, nil)
-		req.Header.Set("Authorization", "Bearer ok")
-		rec := httptest.NewRecorder()
-		app.ServeHTTP(rec, req)
+		rec := do(app, http.MethodGet, tc.path, nil, "Authorization", "Bearer ok")
 		if rec.Code != 200 || rec.Body.String() != tc.want {
 			t.Fatalf("%s: got %d %q, want %q", tc.path, rec.Code, rec.Body.String(), tc.want)
 		}
+	}
+}
+
+func TestLateMiddlewareAppliesToExistingRoutes(t *testing.T) {
+	app := newApp()
+	app.GET("/x", func(ctx *latte.Ctx) { _ = ctx.Text("x") })
+
+	// Warm the cached chain, then add middleware: the cache must be rebuilt.
+	_ = do(app, http.MethodGet, "/x", nil)
+	app.Use(func(ctx *latte.Ctx) {
+		ctx.SetHeader("X-Late", "1")
+		ctx.Next()
+	})
+
+	if rec := do(app, http.MethodGet, "/x", nil); rec.Header().Get("X-Late") != "1" {
+		t.Fatal("middleware added after the first request was not applied")
+	}
+	if rec := do(app, http.MethodGet, "/missing", nil); rec.Header().Get("X-Late") != "1" || rec.Code != 404 {
+		t.Fatal("global middleware must also run for 404 responses")
+	}
+}
+
+func TestCustomNotFound(t *testing.T) {
+	app := newApp()
+	app.NotFound(func(ctx *latte.Ctx) {
+		_ = ctx.Status(404).Text("custom 404")
+	})
+	if rec := do(app, http.MethodGet, "/nothing", nil); rec.Code != 404 || rec.Body.String() != "custom 404" {
+		t.Fatalf("custom 404: got %d %q", rec.Code, rec.Body.String())
+	}
+}
+
+func TestBuiltinMiddlewares(t *testing.T) {
+	quietLogs(t) // the /panic route logs a stack trace on purpose
+
+	app := newApp()
+	app.Use(
+		latte.Recover(),
+		latte.RequestID(),
+		latte.SecureHeaders(),
+		latte.CORS(),
+	)
+
+	app.GET("/panic", func(ctx *latte.Ctx) {
+		panic("boom")
+	})
+	app.With(latte.RateLimit(2, time.Minute)).GET("/limited", func(ctx *latte.Ctx) {
+		_ = ctx.Text("ok")
+	})
+
+	// Recover + headers
+	rec := do(app, http.MethodGet, "/panic", nil)
+	if rec.Code != 500 || rec.Header().Get("X-Request-ID") == "" || rec.Header().Get("X-Content-Type-Options") != "nosniff" {
+		t.Fatalf("recover/headers failed: code=%d headers=%v", rec.Code, rec.Header())
+	}
+
+	// RequestID keeps an incoming ID
+	if rec := do(app, http.MethodGet, "/limited", nil, "X-Request-ID", "abc-123"); rec.Header().Get("X-Request-ID") != "abc-123" {
+		t.Fatalf("RequestID did not propagate incoming id: %q", rec.Header().Get("X-Request-ID"))
+	}
+
+	// RateLimit (new client IP, since the request above used 192.0.2.1)
+	for i := 0; i < 3; i++ {
+		r := httptest.NewRequest(http.MethodGet, "/limited", nil)
+		r.RemoteAddr = "10.0.0.1:1234"
+		w := httptest.NewRecorder()
+		app.ServeHTTP(w, r)
+		if i < 2 && w.Code != 200 {
+			t.Fatalf("request %d expected 200, got %d", i, w.Code)
+		}
+		if i == 2 && (w.Code != http.StatusTooManyRequests || w.Header().Get("Retry-After") == "") {
+			t.Fatalf("request 3 expected 429 with Retry-After, got %d", w.Code)
+		}
+	}
+}
+
+func TestCORS(t *testing.T) {
+	app := newApp()
+	app.Use(latte.CORS(latte.CORSConfig{
+		AllowOrigins:     "https://app.example.com, https://admin.example.com",
+		AllowCredentials: true,
+	}))
+	app.GET("/data", func(ctx *latte.Ctx) { _ = ctx.Text("data") })
+
+	// Allowed origin is reflected
+	rec := do(app, http.MethodGet, "/data", nil, "Origin", "https://admin.example.com")
+	if rec.Header().Get("Access-Control-Allow-Origin") != "https://admin.example.com" ||
+		rec.Header().Get("Access-Control-Allow-Credentials") != "true" {
+		t.Fatalf("allowed origin not reflected: %v", rec.Header())
+	}
+
+	// Unknown origin gets no Allow-Origin header
+	rec = do(app, http.MethodGet, "/data", nil, "Origin", "https://evil.example.com")
+	if rec.Header().Get("Access-Control-Allow-Origin") != "" {
+		t.Fatalf("unknown origin must not be allowed: %v", rec.Header())
+	}
+
+	// Preflight is answered with 204, even without an OPTIONS route
+	rec = do(app, http.MethodOptions, "/data", nil, "Origin", "https://app.example.com")
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("preflight: got %d, want 204", rec.Code)
+	}
+}
+
+func TestBasicAuth(t *testing.T) {
+	app := newApp()
+	app.With(latte.BasicAuth(func(user, pass string) bool {
+		return user == "admin" && latte.ConstantTimeEquals(pass, "secret")
+	})).GET("/admin", func(ctx *latte.Ctx) {
+		_ = ctx.Text("hi " + ctx.GetString("username"))
+	})
+
+	if rec := do(app, http.MethodGet, "/admin", nil); rec.Code != 401 || rec.Header().Get("WWW-Authenticate") == "" {
+		t.Fatalf("missing credentials: got %d", rec.Code)
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/admin", nil)
+	req.SetBasicAuth("admin", "secret")
+	rec := httptest.NewRecorder()
+	app.ServeHTTP(rec, req)
+	if rec.Code != 200 || rec.Body.String() != "hi admin" {
+		t.Fatalf("valid credentials: got %d %q", rec.Code, rec.Body.String())
+	}
+}
+
+func TestLogger(t *testing.T) {
+	var (
+		mu  sync.Mutex
+		buf bytes.Buffer
+	)
+	out := writerFunc(func(p []byte) (int, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		return buf.Write(p)
+	})
+
+	app := newApp()
+	app.Use(latte.Logger(latte.LoggerConfig{
+		Output: out,
+		Skip:   func(ctx *latte.Ctx) bool { return ctx.Path() == "/health" },
+	}))
+	app.GET("/hello", func(ctx *latte.Ctx) { _ = ctx.Status(201).Text("hi") })
+	app.GET("/health", func(ctx *latte.Ctx) { _ = ctx.Text("ok") })
+
+	_ = do(app, http.MethodGet, "/hello", nil)
+	_ = do(app, http.MethodGet, "/health", nil)
+
+	// The logger writes asynchronously, so wait briefly for the line.
+	deadline := time.Now().Add(time.Second)
+	for {
+		mu.Lock()
+		got := buf.String()
+		mu.Unlock()
+		if strings.Contains(got, "GET /hello -> 201") {
+			if strings.Contains(got, "/health") {
+				t.Fatalf("Skip was ignored: %q", got)
+			}
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("log line not written: %q", got)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+type writerFunc func([]byte) (int, error)
+
+func (f writerFunc) Write(p []byte) (int, error) { return f(p) }
+
+// --- request context ---
+
+func TestClientIP(t *testing.T) {
+	handler := func(ctx *latte.Ctx) { _ = ctx.Text(ctx.IP()) }
+
+	// Default: proxy headers are ignored, so clients cannot spoof their IP.
+	plain := newApp()
+	plain.GET("/ip", handler)
+	req := httptest.NewRequest(http.MethodGet, "/ip", nil)
+	req.RemoteAddr = "10.1.1.1:5555"
+	req.Header.Set("X-Forwarded-For", "1.2.3.4")
+	rec := httptest.NewRecorder()
+	plain.ServeHTTP(rec, req)
+	if rec.Body.String() != "10.1.1.1" {
+		t.Fatalf("default IP: got %q, want 10.1.1.1", rec.Body.String())
+	}
+
+	// Behind a trusted proxy: the left-most X-Forwarded-For entry wins.
+	proxied := latte.New(latte.Config{DisableBanner: true, TrustProxyHeaders: true})
+	proxied.GET("/ip", handler)
+	req = httptest.NewRequest(http.MethodGet, "/ip", nil)
+	req.Header.Set("X-Forwarded-For", "1.2.3.4, 10.0.0.1")
+	rec = httptest.NewRecorder()
+	proxied.ServeHTTP(rec, req)
+	if rec.Body.String() != "1.2.3.4" {
+		t.Fatalf("proxied IP: got %q, want 1.2.3.4", rec.Body.String())
+	}
+}
+
+func TestQueryHelpers(t *testing.T) {
+	app := newApp()
+	app.GET("/search", func(ctx *latte.Ctx) {
+		_ = ctx.JSON(latte.Map{
+			"q":      ctx.Query("q"),
+			"page":   ctx.QueryInt("page", 1),
+			"active": ctx.QueryBool("active"),
+			"sort":   ctx.Query("sort", "asc"),
+		})
+	})
+
+	rec := do(app, http.MethodGet, "/search?q=latte&page=3&active=true", nil)
+	for _, want := range []string{`"q":"latte"`, `"page":3`, `"active":true`, `"sort":"asc"`} {
+		if !strings.Contains(rec.Body.String(), want) {
+			t.Fatalf("query helpers: body %s missing %s", rec.Body.String(), want)
+		}
+	}
+}
+
+func TestBodyLimit(t *testing.T) {
+	app := latte.New(latte.Config{DisableBanner: true, MaxBodyBytes: 16})
+	app.POST("/echo", func(ctx *latte.Ctx) {
+		var v map[string]any
+		if err := ctx.BindJSON(&v); err != nil {
+			var tooLarge *http.MaxBytesError
+			if errors.As(err, &tooLarge) {
+				_ = ctx.Status(http.StatusRequestEntityTooLarge).Text("too large")
+				return
+			}
+			_ = ctx.Status(400).Text(err.Error())
+			return
+		}
+		_ = ctx.JSON(v)
+	})
+
+	if rec := do(app, http.MethodPost, "/echo", strings.NewReader(`{"a":1}`)); rec.Code != 200 {
+		t.Fatalf("small body: got %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := do(app, http.MethodPost, "/echo", strings.NewReader(`{"name":"a very long value"}`)); rec.Code != 413 {
+		t.Fatalf("large body: got %d %s, want 413", rec.Code, rec.Body.String())
 	}
 }
 
@@ -226,7 +558,7 @@ func TestMultipartFormUploadAndBind(t *testing.T) {
 	tmpDir := t.TempDir()
 	uploadDir := filepath.Join(tmpDir, "uploads")
 
-	app := latte.New(latte.Config{DisableBanner: true})
+	app := newApp()
 
 	app.POST("/users", func(ctx *latte.Ctx) {
 		name := ctx.Form("name")
@@ -262,6 +594,7 @@ func TestMultipartFormUploadAndBind(t *testing.T) {
 		_ = ctx.JSON(payload)
 	})
 
+	// Multipart upload with a path-traversal filename: only the base name may be used.
 	var body bytes.Buffer
 	writer := multipart.NewWriter(&body)
 	_ = writer.WriteField("name", "Maria")
@@ -270,11 +603,7 @@ func TestMultipartFormUploadAndBind(t *testing.T) {
 	_, _ = io.WriteString(part, "png-binary-data")
 	_ = writer.Close()
 
-	req := httptest.NewRequest(http.MethodPost, "/users", &body)
-	req.Header.Set("Content-Type", writer.FormDataContentType())
-	rec := httptest.NewRecorder()
-	app.ServeHTTP(rec, req)
-
+	rec := do(app, http.MethodPost, "/users", &body, "Content-Type", writer.FormDataContentType())
 	if rec.Code != 201 {
 		t.Fatalf("POST /users: code=%d body=%s", rec.Code, rec.Body.String())
 	}
@@ -284,27 +613,90 @@ func TestMultipartFormUploadAndBind(t *testing.T) {
 		t.Fatalf("uploaded file not saved safely at %s: err=%v", savedFile, err)
 	}
 
+	// Missing file
+	var empty bytes.Buffer
+	w2 := multipart.NewWriter(&empty)
+	_ = w2.WriteField("name", "NoFile")
+	_ = w2.Close()
+	if rec := do(app, http.MethodPost, "/users", &empty, "Content-Type", w2.FormDataContentType()); rec.Code != 400 {
+		t.Fatalf("missing avatar: got %d, want 400", rec.Code)
+	}
+
 	// JSON bind
-	reqJSON := httptest.NewRequest(http.MethodPost, "/bind", strings.NewReader(`{"name":"Ana","age":31}`))
-	reqJSON.Header.Set("Content-Type", "application/json")
-	recJSON := httptest.NewRecorder()
-	app.ServeHTTP(recJSON, reqJSON)
-	if recJSON.Code != 200 || !strings.Contains(recJSON.Body.String(), `"name":"Ana"`) {
-		t.Fatalf("JSON bind failed: %d %s", recJSON.Code, recJSON.Body.String())
+	rec = do(app, http.MethodPost, "/bind", strings.NewReader(`{"name":"Ana","age":31}`), "Content-Type", "application/json")
+	if rec.Code != 200 || !strings.Contains(rec.Body.String(), `"name":"Ana"`) {
+		t.Fatalf("JSON bind failed: %d %s", rec.Code, rec.Body.String())
 	}
 
 	// Form bind
 	form := url.Values{}
 	form.Set("name", "Pedro")
 	form.Set("age", "40")
-	reqForm := httptest.NewRequest(http.MethodPost, "/bind", strings.NewReader(form.Encode()))
-	reqForm.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	recForm := httptest.NewRecorder()
-	app.ServeHTTP(recForm, reqForm)
-	if recForm.Code != 200 || !strings.Contains(recForm.Body.String(), `"age":40`) {
-		t.Fatalf("Form bind failed: %d %s", recForm.Code, recForm.Body.String())
+	rec = do(app, http.MethodPost, "/bind", strings.NewReader(form.Encode()), "Content-Type", "application/x-www-form-urlencoded")
+	if rec.Code != 200 || !strings.Contains(rec.Body.String(), `"age":40`) {
+		t.Fatalf("Form bind failed: %d %s", rec.Code, rec.Body.String())
+	}
+
+	// Invalid form value
+	form.Set("age", "forty")
+	rec = do(app, http.MethodPost, "/bind", strings.NewReader(form.Encode()), "Content-Type", "application/x-www-form-urlencoded")
+	if rec.Code != 400 {
+		t.Fatalf("invalid form value: got %d, want 400", rec.Code)
 	}
 }
+
+func TestResponseHelpers(t *testing.T) {
+	app := newApp()
+	app.GET("/html", func(ctx *latte.Ctx) { _ = ctx.HTML("<b>hi</b>") })
+	app.GET("/bytes", func(ctx *latte.Ctx) { _ = ctx.Send([]byte{1, 2, 3}) })
+	app.GET("/custom-ct", func(ctx *latte.Ctx) { _ = ctx.ContentType("text/csv").Text("a,b") })
+	app.GET("/redirect", func(ctx *latte.Ctx) { _ = ctx.Redirect("/html", http.StatusMovedPermanently) })
+	app.GET("/cookie", func(ctx *latte.Ctx) {
+		ctx.SetCookie(&http.Cookie{Name: "session", Value: "abc"})
+		_ = ctx.Text(ctx.Cookie("theme"))
+	})
+
+	cases := []struct {
+		path, contentType string
+		status            int
+	}{
+		{"/html", "text/html; charset=utf-8", 200},
+		{"/bytes", "application/octet-stream", 200},
+		{"/custom-ct", "text/csv", 200},
+	}
+	for _, tc := range cases {
+		rec := do(app, http.MethodGet, tc.path, nil)
+		if rec.Code != tc.status || rec.Header().Get("Content-Type") != tc.contentType {
+			t.Fatalf("%s: got %d %q", tc.path, rec.Code, rec.Header().Get("Content-Type"))
+		}
+	}
+
+	if rec := do(app, http.MethodGet, "/redirect", nil); rec.Code != 301 || rec.Header().Get("Location") != "/html" {
+		t.Fatalf("redirect: got %d %q", rec.Code, rec.Header().Get("Location"))
+	}
+
+	rec := do(app, http.MethodGet, "/cookie", nil, "Cookie", "theme=dark")
+	if rec.Body.String() != "dark" || !strings.Contains(rec.Header().Get("Set-Cookie"), "session=abc") {
+		t.Fatalf("cookies: body=%q set-cookie=%q", rec.Body.String(), rec.Header().Get("Set-Cookie"))
+	}
+}
+
+func TestDownloadUTF8Filename(t *testing.T) {
+	tmp := t.TempDir()
+	file := filepath.Join(tmp, "report.txt")
+	_ = os.WriteFile(file, []byte("data"), 0o644)
+
+	app := newApp()
+	app.GET("/download", func(ctx *latte.Ctx) { _ = ctx.Download(file, "relatório.txt") })
+
+	rec := do(app, http.MethodGet, "/download", nil)
+	cd := rec.Header().Get("Content-Disposition")
+	if rec.Code != 200 || !strings.HasPrefix(cd, "attachment") || !strings.Contains(cd, "relat%C3%B3rio.txt") {
+		t.Fatalf("download: code=%d disposition=%q", rec.Code, cd)
+	}
+}
+
+// --- templates, static files & config ---
 
 func TestTemplatesStaticAndConfig(t *testing.T) {
 	tmp := t.TempDir()
@@ -332,21 +724,30 @@ func TestTemplatesStaticAndConfig(t *testing.T) {
 	app.GET("/", func(ctx *latte.Ctx) {
 		_ = ctx.Render("index", latte.Map{"title": ctx.Env("APP_NAME")})
 	})
+	app.GET("/missing-view", func(ctx *latte.Ctx) {
+		_ = ctx.Render("does-not-exist")
+	})
 
-	// Template render
-	req := httptest.NewRequest(http.MethodGet, "/", nil)
-	rec := httptest.NewRecorder()
-	app.ServeHTTP(rec, req)
-	if rec.Code != 200 || rec.Body.String() != "<h1>latte WEB</h1>" {
+	// Template render: the `upper` helper turns "latte Web" into "LATTE WEB".
+	rec := do(app, http.MethodGet, "/", nil)
+	if rec.Code != 200 || rec.Body.String() != "<h1>LATTE WEB</h1>" {
 		t.Fatalf("template render failed: %d %q", rec.Code, rec.Body.String())
 	}
 
+	// Unknown template goes to the error handler (500)
+	if rec := do(app, http.MethodGet, "/missing-view", nil); rec.Code != 500 {
+		t.Fatalf("missing template: got %d, want 500", rec.Code)
+	}
+
 	// Static file
-	reqCSS := httptest.NewRequest(http.MethodGet, "/app.css", nil)
-	recCSS := httptest.NewRecorder()
-	app.ServeHTTP(recCSS, reqCSS)
-	if recCSS.Code != 200 || !strings.Contains(recCSS.Body.String(), "color: #111") {
-		t.Fatalf("static serve failed: %d %q", recCSS.Code, recCSS.Body.String())
+	rec = do(app, http.MethodGet, "/app.css", nil)
+	if rec.Code != 200 || !strings.Contains(rec.Body.String(), "color: #111") {
+		t.Fatalf("static serve failed: %d %q", rec.Code, rec.Body.String())
+	}
+
+	// Path traversal must not escape the static directory
+	if rec := do(app, http.MethodGet, "/../.env", nil); rec.Code == 200 && strings.Contains(rec.Body.String(), "APP_NAME") {
+		t.Fatal("static path traversal exposed .env")
 	}
 
 	// Config values
@@ -355,6 +756,9 @@ func TestTemplatesStaticAndConfig(t *testing.T) {
 	}
 	if app.Env("server.host") != "127.0.0.1" || app.EnvInt("SERVER_PORT") != 8081 {
 		t.Fatalf("toml parsing failed: host=%q port=%d", app.Env("server.host"), app.EnvInt("SERVER_PORT"))
+	}
+	if app.Env("NOT_SET_ANYWHERE", "fallback") != "fallback" {
+		t.Fatal("Env default value not returned")
 	}
 
 	var tomlCfg struct {
@@ -368,47 +772,65 @@ func TestTemplatesStaticAndConfig(t *testing.T) {
 	}
 }
 
-func TestBuiltinMiddlewares(t *testing.T) {
-	app := latte.New(latte.Config{DisableBanner: true})
-	app.Use(
-		latte.Recover(),
-		latte.RequestID(),
-		latte.SecureHeaders(),
-		latte.CORS(),
-	)
+func TestTemplateReload(t *testing.T) {
+	viewsDir := t.TempDir()
+	view := filepath.Join(viewsDir, "page.html")
+	_ = os.WriteFile(view, []byte(`<p>v1 {{.}}</p>`), 0o644)
 
-	app.GET("/panic", func(ctx *latte.Ctx) {
-		panic("boom")
+	app := latte.New(latte.Config{
+		DisableBanner:   true,
+		View:            filepath.Join(viewsDir, "*.html"),
+		ReloadTemplates: true,
 	})
+	app.GET("/", func(ctx *latte.Ctx) { _ = ctx.Render("page", "x") })
 
-	app.With(latte.RateLimit(2, time.Minute)).GET("/limited", func(ctx *latte.Ctx) {
-		_ = ctx.Text("ok")
-	})
-
-	// Recover
-	rec := httptest.NewRecorder()
-	app.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/panic", nil))
-	if rec.Code != 500 || rec.Header().Get("X-Request-ID") == "" || rec.Header().Get("X-Content-Type-Options") != "nosniff" {
-		t.Fatalf("recover/headers failed: code=%d headers=%v", rec.Code, rec.Header())
+	if rec := do(app, http.MethodGet, "/", nil); rec.Body.String() != "<p>v1 x</p>" {
+		t.Fatalf("initial render: %q", rec.Body.String())
 	}
 
-	// RateLimit
-	for i := 0; i < 3; i++ {
-		r := httptest.NewRequest(http.MethodGet, "/limited", nil)
-		r.RemoteAddr = "10.0.0.1:1234"
-		w := httptest.NewRecorder()
-		app.ServeHTTP(w, r)
-		if i < 2 && w.Code != 200 {
-			t.Fatalf("request %d expected 200, got %d", i, w.Code)
-		}
-		if i == 2 && w.Code != http.StatusTooManyRequests {
-			t.Fatalf("request 3 expected 429, got %d", w.Code)
-		}
+	// Edit the file and make sure its mtime changes, then wait past the
+	// reload check interval (500ms).
+	_ = os.WriteFile(view, []byte(`<p>v2 {{.}}</p>`), 0o644)
+	future := time.Now().Add(2 * time.Second)
+	_ = os.Chtimes(view, future, future)
+	time.Sleep(600 * time.Millisecond)
+
+	if rec := do(app, http.MethodGet, "/", nil); rec.Body.String() != "<p>v2 x</p>" {
+		t.Fatalf("reloaded render: %q", rec.Body.String())
 	}
 }
 
+// --- concurrency ---
+
+func TestConcurrentRequests(t *testing.T) {
+	app := newApp()
+	app.Use(latte.RequestID(), latte.CORS())
+	app.GET("/users/:id", func(ctx *latte.Ctx) {
+		_ = ctx.JSON(latte.Map{"id": ctx.Param("id")})
+	})
+
+	var wg sync.WaitGroup
+	for g := 0; g < 16; g++ {
+		wg.Add(1)
+		go func(g int) {
+			defer wg.Done()
+			for i := 0; i < 200; i++ {
+				id := fmt.Sprintf("%d-%d", g, i)
+				rec := do(app, http.MethodGet, "/users/"+id, nil)
+				if !strings.Contains(rec.Body.String(), `"id":"`+id+`"`) {
+					t.Errorf("context leaked between requests: want %s, got %s", id, rec.Body.String())
+					return
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+}
+
+// --- benchmarks ---
+
 func BenchmarkStaticJSON(b *testing.B) {
-	app := latte.New(latte.Config{DisableBanner: true})
+	app := newApp()
 	payload := latte.Map{"hello": "world"}
 	app.GET("/json", func(ctx *latte.Ctx) {
 		_ = ctx.JSON(payload)
@@ -424,7 +846,7 @@ func BenchmarkStaticJSON(b *testing.B) {
 }
 
 func BenchmarkParamRoute(b *testing.B) {
-	app := latte.New(latte.Config{DisableBanner: true})
+	app := newApp()
 	app.GET("/users/:id/posts/:pid", func(ctx *latte.Ctx) {
 		_ = ctx.Text(ctx.Param("id"))
 	})
@@ -439,7 +861,7 @@ func BenchmarkParamRoute(b *testing.B) {
 }
 
 func BenchmarkCtxParamNoAlloc(b *testing.B) {
-	app := latte.New(latte.Config{DisableBanner: true})
+	app := newApp()
 	app.GET("/users/:id", func(ctx *latte.Ctx) {
 		id := ctx.Param("id")
 		_, _ = json.Marshal(id)
@@ -452,6 +874,41 @@ func BenchmarkCtxParamNoAlloc(b *testing.B) {
 	for i := 0; i < b.N; i++ {
 		app.ServeHTTP(w, req)
 	}
+}
+
+// BenchmarkRouterOnly measures routing + middleware chain with no response body.
+func BenchmarkRouterOnly(b *testing.B) {
+	app := newApp()
+	app.Use(func(ctx *latte.Ctx) { ctx.Next() })
+	app.GET("/api/v1/users/:id/posts/:pid", func(ctx *latte.Ctx) {})
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/users/1/posts/2", nil)
+	w := discardResponseWriter{header: make(http.Header)}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		app.ServeHTTP(w, req)
+	}
+}
+
+// BenchmarkRender measures a template render through the full stack, in parallel.
+func BenchmarkRender(b *testing.B) {
+	viewsDir := b.TempDir()
+	_ = os.WriteFile(filepath.Join(viewsDir, "index.html"), []byte(`<h1>{{.title}}</h1>`), 0o644)
+
+	app := latte.New(latte.Config{DisableBanner: true, View: filepath.Join(viewsDir, "*.html")})
+	app.GET("/", func(ctx *latte.Ctx) {
+		_ = ctx.Render("index", latte.Map{"title": "latte"})
+	})
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	b.ReportAllocs()
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		w := discardResponseWriter{header: make(http.Header)}
+		for pb.Next() {
+			clear(w.header)
+			app.ServeHTTP(w, req)
+		}
+	})
 }
 
 type discardResponseWriter struct {
