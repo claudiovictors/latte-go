@@ -51,7 +51,7 @@ import latte "github.com/claudiovictors/latte-go"
 To pin a specific release, use its tag:
 
 ```bash
-go get github.com/claudiovictors/latte-go@v0.1.0
+go get github.com/claudiovictors/latte-go@v1.0.8
 ```
 
 ### Working on latte locally
