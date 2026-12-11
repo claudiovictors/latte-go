@@ -1,0 +1,7 @@
+[app]
+name = "latte"
+version = "0.1.0"
+
+[server]
+port = 8080
+read_timeout_ms = 5000

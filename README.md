@@ -1,169 +1,412 @@
 <div align="center">
-	<img src="logo.svg"  width="70px">
+
+<img src="assets/logo.png" alt="latte logo" width="140" height="140" />
+
+# latte
+
+**A fast, minimalist, zero-bloat web framework for Go**
+
+*Radix Tree Router · Pooled `*Ctx` · Built-in Middlewares · HTML Templates · `.env` & `.toml` Config*
+
+[![Go Reference](https://img.shields.io/badge/pkg.go.dev-reference-00ADD8?style=for-the-badge&logo=go&logoColor=white)](https://pkg.go.dev/github.com/claudiovictors/latte-go)
+[![Go Version](https://img.shields.io/badge/Go-1.22+-00ADD8?style=for-the-badge&logo=go&logoColor=white)](https://go.dev/)
+[![License: MIT](https://img.shields.io/badge/License-MIT-0EA5E9?style=for-the-badge)](LICENSE)
+[![Core Dependencies](https://img.shields.io/badge/Core_Deps-Zero-10B981?style=for-the-badge)](#why-latte)
+[![AI Ready](https://img.shields.io/badge/AI_Ready-llms.txt-6366F1?style=for-the-badge)](llms.txt)
+
+[Quick Start](#quick-start) · [Routing](#routing) · [Middleware](#middleware) · [Context API](#context-api) · [Templates & Static](#templates--static-files) · [Config](#configuration-env--toml) · [Server & Security](#server--security) · [Benchmarks](#benchmarks) · [AI Guide](llms.txt)
+
 </div>
 
-<h1 align="center">Kite Framework</h1>
+---
 
-<div align="center">
+## Why latte?
 
-[![Version](https://img.shields.io/badge/version-1.0.5-blue)](CHANGELOG.md)
-[![Go Version](https://img.shields.io/badge/go-1.26.5-00ADD8?logo=go&logoColor=white)](go.mod)
-[![License](https://img.shields.io/badge/license-MIT-green)](LICENSE)
-[![Status](https://img.shields.io/badge/status-em%20produção-green)](CHANGELOG.md)
-[![Go Reference](https://pkg.go.dev/badge/github.com/claudiovictors/kite.svg)](https://pkg.go.dev/github.com/claudiovictors/kite)
-[![Go Report Card](https://goreportcard.com/badge/github.com/claudiovictors/kite)](https://goreportcard.com/report/github.com/claudiovictors/kite)
+*Latte* is Italian for milk: simple, smooth, and it goes with everything. **latte** is designed around two core principles: **raw speed** and **developer ergonomics**.
 
-</div>
+- **Fast Radix Tree Router**: Per-method compressed prefix trees with zero heap allocations on route matching and automatic static > parameter > wildcard precedence. Duplicate routes and conflicting parameter names are caught at startup.
+- **Lock-Free Hot Path**: Middleware chains are prebuilt and cached per route, and read through atomics. Serving a request never takes a mutex in the framework core.
+- **Pooled Context (`*latte.Ctx`)**: Request contexts and response buffers are recycled via `sync.Pool`, storing up to 16 route parameters inline without heap allocations.
+- **Zero External Core Dependencies**: Routing, context, middlewares, templates, static serving, and `.env` parsing rely strictly on Go's standard library. Only [`github.com/BurntSushi/toml`](https://github.com/BurntSushi/toml) is used for `.toml` configuration files.
+- **Clean, Composable Middleware**: Apply middlewares globally (`app.Use`), per-group (`app.Group`), per-scope (`app.With`), or fluently on a route (`route.Use`) — no messy trailing positional arguments.
+- **Batteries Included**: Built-in `Logger`, `Recover`, `CORS`, `RequestID`, `SecureHeaders`, `BasicAuth`, `WebhookHMAC`, `RateLimit`, file uploads (`ctx.Move`), struct binding (`ctx.Bind`), body size limits, and graceful shutdown.
+- **AI-Friendly**: Ships with [`llms.txt`](llms.txt) so Cursor, Claude Code, GitHub Copilot, and Windsurf understand latte's exact idioms immediately.
 
-Kite is a web micro-framework for Go, inspired by Express.js and Laravel. It brings, in a single module and without external dependencies, an HTTP core with routing and middlewares, an Eloquent-style ORM over `database/sql`, JWT/session authentication, and a Blade-like template engine.
-
-## Features
-
-- Zero external dependencies: built entirely on the Go standard library (`net/http`, `database/sql`, `html/template`, `crypto/hmac`, `crypto/rand`, `reflect`).
-- Integrated interactive documentation with **Scalar** (FastAPI-like): automatic **OpenAPI 3.1** generation and a modern UI at `/docs` with no extra setup.
-- Fluent, chainable API, close to the syntax of Express and Eloquent.
-- Tree-based router, with support for named parameters (`:id`) and wildcard (`*`).
-- ORM with a generic Query Builder (`Query[T]`), pagination, joins and manual relationships (`HasMany`, `BelongsTo`).
-- JWT authentication (HS256) and cookie-based session with an in-memory store included.
-- Template engine on top of `html/template`, with directives `@if`, `@foreach`, `@include` and comments `{{-- --}}`.
+---
 
 ## Installation
 
+Requires **Go 1.22 or newer**.
+
 ```bash
-go get github.com/claudiovictors/kite
+go get github.com/claudiovictors/latte-go@latest
 ```
 
-Requires Go 1.26.5 or newer.
+Then import it in your code. The package name is `latte`, so the alias is optional, but it keeps the import clear for readers and tools:
 
-## Quick example
+```go
+import latte "github.com/claudiovictors/latte-go"
+```
+
+To pin a specific release, use its tag:
+
+```bash
+go get github.com/claudiovictors/latte-go@v0.1.0
+```
+
+### Working on latte locally
+
+If you are hacking on latte itself and want your app to use your local copy, add a `replace` directive to your app's `go.mod`:
+
+```go
+replace github.com/claudiovictors/latte-go => ../latte-go
+```
+
+Remove it before deploying, so your app builds from the published version.
+
+---
+
+## Quick Start
 
 ```go
 package main
 
-import kite "github.com/claudiovictors/kite/core"
+import (
+	"log"
+	"net/http"
+
+	latte "github.com/claudiovictors/latte-go"
+)
 
 func main() {
-	app := kite.New()
-
-	app.Get("/", func(req kite.Request, res kite.Response) error {
-		return res.Json(map[string]string{"message": "hello from Kite"})
+	app := latte.New(latte.Config{
+		View:   "views/*.html",
+		Static: "public/",
+		Env:    "config.toml",
 	})
 
-	app.Get("/users/:id", func(req kite.Request, res kite.Response) error {
-		return res.Json(map[string]string{"id": req.Param("id")})
+	app.Use(latte.Recover(), latte.Logger())
+
+	// Read configuration once at startup, not on every request.
+	title := app.Env("APP_NAME", "Hello, latte!")
+
+	app.GET("/", func(ctx *latte.Ctx) {
+		_ = ctx.Render("index", latte.Map{
+			"title": title,
+		})
 	})
 
-	app.Listen(":3000")
-}
-```
-
-## Interactive Documentation with Scalar (FastAPI-like)
-
-Kite automatically generates the **OpenAPI 3.1** specification and serves the interactive **Scalar** UI at `/docs`:
-
-```go
-type CreateUserDTO struct {
-	Name  string `json:"name" doc:"Full name" example:"Carlos Silva" validate:"required"`
-	Email string `json:"email" doc:"Email" format:"email" example:"carlos@email.com" validate:"required"`
-}
-
-type UserResponse struct {
-	ID    string `json:"id" example:"usr_123"`
-	Name  string `json:"name" example:"Carlos Silva"`
-	Email string `json:"email" example:"carlos@email.com"`
-}
-
-func main() {
-	app := kite.New(kite.Config{
-		Title:   "My API",
-		Version: "1.0.0",
-		DocsURL: "/docs", // Scalar UI (default: /docs)
-	})
-
-	app.Post("/users", func(req kite.Request, res kite.Response) error {
-		var dto CreateUserDTO
-		if err := req.BindJson(&dto); err != nil {
-			return res.Status(400).Json(kite.Map{"error": err.Error()})
+	app.GET("/users/:id", func(ctx *latte.Ctx) {
+		id, err := ctx.ParamIntOk("id")
+		if err != nil {
+			_ = ctx.Status(http.StatusNotFound).Map(latte.Map{
+				"message": "user not found",
+			})
+			return
 		}
-		return res.Status(201).Json(UserResponse{ID: "1", Name: dto.Name, Email: dto.Email})
-	}).
-		Summary("Register user").
-		Tags("Users").
-		Body(CreateUserDTO{}).
-		Response(201, UserResponse{})
 
-	app.Listen(":3000")
+		_ = ctx.JSON(http.StatusOK, latte.Map{
+			"id": id,
+		})
+	})
+
+	log.Fatal(app.ListenWithGracefulShutdown(":8080"))
 }
 ```
 
-When running the application:
-- Visit `http://localhost:3000/docs` to see the interactive **Scalar** UI.
-- Visit `http://localhost:3000/openapi.json` to get the OpenAPI 3.1 schema.
+---
 
-### Customizing the Look (Theme and Layout)
+## Routing
 
-By default Kite uses the Scalar `classic` layout, which resembles a traditional Swagger-like interface. If you prefer a more modern API-focused UI, change the `ScalarLayout` to `"modern"`. You can also change the theme color via `ScalarTheme`.
+latte supports all standard HTTP methods plus `WEBHOOK` and `ANY`:
 
 ```go
-	app := kite.New(kite.Config{
-		Title:        "My API",
-		Version:      "1.0.0",
-		ScalarLayout: "modern",         // "classic" (default) or "modern"
-		ScalarTheme:  kite.ThemePurple, // various theme options available
-	})
+app.GET("/users", listUsers)
+app.POST("/users", createUser)
+app.PUT("/users/:id", replaceUser)
+app.PATCH("/users/:id", updateUser)
+app.DELETE("/users/:id", deleteUser)
+app.OPTIONS("/users", optionsUsers)
+app.HEAD("/health", healthHead)
+
+// Dedicated webhook helper (registers POST)
+app.WEBHOOK("/hooks/stripe", handleStripeWebhook)
+
+// Match all standard HTTP methods
+app.ANY("/ping", func(ctx *latte.Ctx) {
+	_ = ctx.Text(ctx.Method())
+})
+
+// Match specific methods
+app.Match([]string{"GET", "POST"}, "/form", handleForm)
 ```
 
-## Project structure
+### Path Patterns
 
-```
-kite/
-├── auth/           # JWT and session authentication
-│   ├── jwt.go
-│   ├── middleware.go
-│   └── session.go
-├── core/           # App, router, middlewares, Request/Response
-│   ├── app.go
-│   ├── context.go
-│   ├── middleware.go
-│   └── router.go
-├── database/       # Eloquent-style ORM over database/sql
-│   ├── orm.go
-│   ├── query_builder.go
-│   └── relations.go
-├── template/       # Blade-style template engine
-│   ├── directives.go
-│   └── engine.go
-├── examples/       # example application
-│   └── main.go
-├── go.mod
-├── LICENSE
-├── README.md
-└── CHANGELOG.md
+| Pattern | Example Path | Extracted Params |
+| :--- | :--- | :--- |
+| Static | `/users/me` | — (highest priority) |
+| Parameter | `/users/:id/posts/:pid` | `id`, `pid` |
+| Wildcard | `/files/*filepath` | `filepath` |
+
+Trailing slashes are normalized (`/users/7/` matches `/users/:id`) unless `Config.StrictRouting` is `true`.
+
+### Route Conflicts
+
+latte panics at startup instead of failing silently at runtime:
+
+```go
+app.GET("/users/:id", showUser)
+app.GET("/users/:id", showUser)       // panic: duplicate route
+app.GET("/users/:name/posts", posts)  // panic: :name conflicts with :id at the same position
 ```
 
-## Running tests
+Register all routes and middleware before calling `Listen`.
+
+### Route Groups
+
+```go
+api := app.Group("/api/v1", authMiddleware)
+api.GET("/profile", getProfile)
+api.POST("/tokens", issueToken)
+
+admin := api.Group("/admin", adminOnlyMiddleware)
+admin.DELETE("/users/:id", banUser)
+```
+
+---
+
+## Middleware
+
+Every middleware uses the exact same `func(ctx *latte.Ctx)` signature as route handlers. Call `ctx.Next()` to continue, or call `ctx.Abort*()` to stop the chain:
+
+```go
+func authMiddleware(ctx *latte.Ctx) {
+	if ctx.Header("Authorization") == "" {
+		ctx.AbortWithJSON(401, latte.Map{"error": "unauthorized"})
+		return
+	}
+	ctx.Set("user_id", "usr_42")
+	ctx.Next()
+}
+```
+
+> A middleware that returns without calling `ctx.Next()` does **not** stop the chain; the next handler still runs. Use `ctx.Abort()` (or `AbortWithJSON` / `AbortWithStatus`) to stop it.
+
+### Four Clean Ways to Apply Middleware
+
+```go
+// 1. Global (runs on all routes, including 404s)
+app.Use(latte.Recover(), latte.Logger(), latte.CORS())
+
+// 2. Scoped builder with .With(...)
+app.With(authMiddleware).GET("/dashboard", dashboardHandler)
+
+// 3. Fluent post-registration on *Route
+app.GET("/settings", settingsHandler).Use(authMiddleware)
+
+// 4. Group-level
+v1 := app.Group("/v1", authMiddleware)
+```
+
+### Built-in Middlewares
+
+| Middleware | Description |
+| :--- | :--- |
+| `latte.Logger(cfg...)` | Logs method, path, status, latency and client IP. Writes asynchronously through a buffer, so requests never wait on terminal or disk I/O |
+| `latte.Recover()` | Recovers panics, logs the stack trace and returns `500` JSON cleanly |
+| `latte.CORS(cfg...)` | Configurable CORS headers + automatic `OPTIONS` preflight |
+| `latte.RequestID()` | Generates/propagates `X-Request-ID` header and `request_id` local |
+| `latte.SecureHeaders()` | Adds `nosniff`, `X-Frame-Options`, `X-XSS-Protection`, `Referrer-Policy` |
+| `latte.BasicAuth(fn)` | HTTP Basic Authentication; use `latte.ConstantTimeEquals` in your validator |
+| `latte.WebhookHMAC(secret)` | Validates `sha256=<hex>` HMAC signatures (`X-Hub-Signature-256`) |
+| `latte.RateLimit(n, win)` | Per-IP fixed-window rate limiter returning `429 Too Many Requests` |
+
+### Logger Options
+
+```go
+app.Use(latte.Logger(latte.LoggerConfig{
+	Output: logFile, // any io.Writer, defaults to os.Stdout
+	Skip: func(ctx *latte.Ctx) bool {
+		return ctx.Path() == "/health" // don't log health checks
+	},
+}))
+```
+
+---
+
+## Context API
+
+### Responses (Chainable)
+
+```go
+ctx.JSON(data)                                       // 200 OK JSON
+ctx.JSON(201, data)                                  // 201 Created JSON
+ctx.Status(404).Map(latte.Map{"message": "missing"}) // Chainable status + Map
+ctx.Send("hello")                                    // Smart sender (string, []byte, int, JSON)
+ctx.Send(201, "created")                             // Status + smart payload
+ctx.Text("plain text")                               // text/plain
+ctx.String("hello %s", name)                         // formatted text/plain
+ctx.HTML("<h1>Hello</h1>")                           // text/html
+ctx.Render("index", latte.Map{"title": "Home"})      // Render HTML template
+ctx.Redirect("/login", 302)                          // Redirect
+ctx.SendFile("report.pdf")                           // Serve file
+ctx.Download("report.pdf", "relatório.pdf")          // Attachment download (UTF-8 names supported)
+ctx.SendStatus(204)                                  // Empty status response
+```
+
+### Params, Queries, Forms & File Uploads
+
+```go
+// URL Params
+id := ctx.Param("id")
+num := ctx.ParamInt("id")
+numStrict, err := ctx.ParamIntOk("id")
+price := ctx.ParamFloat("price")
+active := ctx.ParamBool("active")
+
+// Query String (?page=2&sort=asc)
+page := ctx.QueryInt("page", 1)
+sort := ctx.Query("sort", "asc")
+
+// Forms & Multipart File Upload
+name := ctx.Form("name")
+age := ctx.FormInt("age")
+file := ctx.FormFile("avatar")
+if file == nil {
+	_ = ctx.Status(400).Map(latte.Map{"error": "avatar is required"})
+	return
+}
+savedPath, err := ctx.Move("uploads", file) // Sanitizes filename & creates dir safely
+
+// Raw Body & Auto-Binding (JSON or Form)
+raw := ctx.Body()
+text := ctx.BodyString()
+body, readErr := ctx.BodyE() // also returns read errors, e.g. body too large
+
+var input CreateUserInput
+if err := ctx.Bind(&input); err != nil {
+	_ = ctx.Status(400).Map(latte.Map{"error": err.Error()})
+	return
+}
+```
+
+> **Note on Pooling:** `*latte.Ctx` instances are recycled after each request. Never store `*latte.Ctx` or use it from another goroutine after the handler returns — copy any needed strings/structs first.
+
+---
+
+## Templates & Static Files
+
+```go
+app := latte.New(latte.Config{
+	View:            "views/*.html", // Also supports recursive "views/**/*.html"
+	ReloadTemplates: true,           // Development only: re-parse when files change
+	Static:          "public/",      // Directory for static assets
+	StaticPrefix:    "/public",      // Optional URL prefix (defaults to "/")
+	ViewFuncs: template.FuncMap{
+		"greet": func(s string) string { return "Hi, " + s },
+	},
+})
+```
+
+Templates are compiled once at startup and rendered into pooled buffers before the response is written, so a template error never sends half a page.
+
+With `ReloadTemplates: true`, latte checks the template files for changes at most twice per second and only re-parses when a file was added, removed or modified. If an edit has a syntax error, the error is returned and the last good templates stay loaded. Leave it `false` in production.
+
+**Built-in template helpers:** `upper`, `lower`, `trim`, `safeHTML`, `json`, `now`, `year`, `formatDate`.
+
+Static files are only checked when no dynamic route matches, and directories are served only when they contain an `index.html` (no directory listings).
+
+---
+
+## Configuration (`.env` & `.toml`)
+
+latte loads `.env` files natively (supporting comments, `export`, single/double quotes, and `${VAR}` expansion) and `.toml` files via `BurntSushi/toml`:
+
+```go
+app := latte.New(latte.Config{
+	EnvFiles: []string{".env", "config.toml"},
+})
+
+port := app.Env("APP_PORT", ":8080")
+workers := app.EnvInt("WORKERS", 4)
+debug := app.EnvBool("DEBUG", false)
+
+// Nested TOML keys like [server] port = 8080 are also flattened:
+tomlPort := app.EnvInt("server.port") // or app.EnvInt("SERVER_PORT")
+
+// Or decode TOML directly into a typed struct:
+var cfg MyAppConfig
+_ = app.BindConfig(&cfg)
+```
+
+Lookup precedence: **OS Environment** → **Loaded `.env` / `.toml`** → **Optional Default**. Values from `.env` are exported to the process environment, but existing OS variables are never overwritten.
+
+---
+
+## Server & Security
+
+```go
+app := latte.New(latte.Config{
+	MaxBodyBytes:      5 << 20,          // request body limit (default 10 MB)
+	ReadHeaderTimeout: 5 * time.Second,  // default 10s, protects against slow-header clients
+	ReadTimeout:       15 * time.Second,
+	WriteTimeout:      15 * time.Second,
+	IdleTimeout:       60 * time.Second,
+	TrustProxyHeaders: true,             // only behind a reverse proxy you control
+})
+```
+
+- **Body limits**: bodies larger than `MaxBodyBytes` make `ctx.BodyE()`, `ctx.BindJSON()` and `ctx.Bind()` return an `*http.MaxBytesError` instead of silently truncating the payload. `WebhookHMAC` answers `413` in that case.
+- **Client IP**: by default `ctx.IP()` uses the TCP peer address. With `TrustProxyHeaders: true` it reads `X-Forwarded-For` and `X-Real-IP` first. Enable it only behind Nginx, Caddy or a load balancer; otherwise clients can fake their IP and bypass `RateLimit`.
+- **Graceful shutdown**: `app.ListenWithGracefulShutdown(":8080")` waits for `SIGINT`/`SIGTERM` and gives in-flight requests up to 10 seconds (configurable) to finish.
+
+---
+
+## Benchmarks
+
+Measured with `go test -v -bench=. -benchmem ./...` on `linux/amd64` (`Intel Core m5-6Y54 @ 1.10GHz`, Go 1.26.8):
+
+| Benchmark | Time / op | Bytes / op | Allocs / op |
+| :--- | :--- | :--- | :--- |
+| `BenchmarkCtxParamNoAlloc-4` | **439.1 ns/op** | 24 B/op | 2 allocs/op |
+| `BenchmarkParamRoute-4` | **1915 ns/op** | 1008 B/op | 9 allocs/op |
+| `BenchmarkStaticJSON-4` | **2648 ns/op** | 1136 B/op | 13 allocs/op |
+
+*(In `BenchmarkStaticJSON` and `BenchmarkParamRoute`, allocations are dominated by `httptest.NewRecorder()` and `encoding/json`.)*
+
+---
+
+## AI Coding Assistants
+
+latte includes [`llms.txt`](llms.txt) at the repository root with complete API signatures, patterns, and guardrails tailored for **Cursor**, **Claude Code**, **Antigravity**, **Windsurf**, and **GitHub Copilot**.
+
+Point your AI assistant to `@llms.txt` when building apps with latte.
+
+---
+
+## Roadmap
+
+1. **Zero-Alloc Hot-Path Encoder**: Optional fast JSON serializer for `latte.Map` and pooled `gzip` compression middleware.
+2. **Automatic `405 Method Not Allowed`**: Cross-tree check when a path exists under another HTTP method, setting the `Allow` header.
+3. **Declarative Validation**: Built-in `validate:"required,min=3,email"` tag support inside `ctx.Bind(&dto)` with zero external dependencies.
+4. **Template Layouts**: First-class `Layout` support (`{{template "content" .}}`) for shared HTML shells.
+5. **Server-Sent Events (`ctx.SSE`)**: Built-in streaming helper using `http.Flusher`.
+6. **Optional `fasthttp` Adapter**: Build-tagged engine option for extreme microbenchmark workloads while keeping `net/http` as default.
+
+---
+
+## Contributing
+
+Issues and pull requests are welcome at [github.com/claudiovictors/latte-go](https://github.com/claudiovictors/latte-go). Before opening a PR, run:
 
 ```bash
-go test ./... -v
+go vet ./...
+go test -race ./...
 ```
 
-## Running the example
-
-```bash
-cd examples
-go run main.go
-```
-
-## Project status
-
-Kite is in active development. The `core`, `database`, `auth` and `template` packages are already functional, but the API may change until the first stable release. Known roadmap items:
-
-- Active Record in the ORM (`model.Save()`, `model.Delete()`)
-- Migrations
-- Eager loading of relationships (`.With(...)`)
-- Support for RS256/ES256 in JWT
-- Dedicated parser for template directives to replace the current regex-based implementation
-
-See the [CHANGELOG](CHANGELOG.md) for the history of changes.
+---
 
 ## License
+
+Released under the [MIT License](LICENSE).

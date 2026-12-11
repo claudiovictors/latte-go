@@ -1,0 +1,226 @@
+# latte
+
+> A fast, minimalist, zero-bloat Go web framework with a Radix Tree router, pooled `*Ctx`, built-in middlewares, `html/template` rendering, static file serving, and `.env` / `.toml` configuration support. Core uses Go standard library only; `github.com/BurntSushi/toml` is used solely for TOML configuration files.
+
+## Module & Setup
+
+- Module name: `latte` (Go 1.26+)
+- Local usage in another Go project (`go.mod`):
+  ```go
+  require latte v0.0.0
+  replace latte => /var/www/libs/latte
+  ```
+- Import: `import "latte"`
+
+## Core Rules for AI Coding Assistants
+
+1. **Handler signature is `func(ctx *latte.Ctx)`** — handlers do NOT return `error`.
+2. **Never pass middleware as a 3rd argument to `app.GET(...)`**. Use:
+   - `app.With(mw1, mw2).GET("/path", handler)`
+   - `app.GET("/path", handler).Use(mw)`
+   - `api := app.Group("/api", mw)` or `api.Use(mw)`
+   - `app.Use(mw)` (global)
+3. **Middleware control flow**: Call `ctx.Next()` to continue the chain. Stop execution by returning without `ctx.Next()` or calling `ctx.Abort()`, `ctx.AbortWithStatus(code)`, or `ctx.AbortWithJSON(code, data)`.
+4. **Map literal type**: Use `latte.Map{...}` or `latte.M{...}` (aliases for `map[string]any`).
+5. **Do not retain `*latte.Ctx` after the handler returns**: `Ctx` instances are pooled via `sync.Pool` and reset after each request. Copy any values you need before spawning background goroutines.
+6. **PATCH method**: Use `app.PATCH(...)` (not `PATH`). `app.WEBHOOK(path, handler)` registers a `POST` route.
+
+## Initialization (`latte.New`)
+
+```go
+app := latte.New()
+
+// Or with configuration:
+app := latte.New(latte.Config{
+    View:            "views/*.html",      // supports "views/**/*.html" too
+    ViewFuncs:       template.FuncMap{},  // optional custom template helpers
+    ReloadTemplates: true,                // reload templates per request in dev
+    Static:          "public/",           // static assets directory
+    StaticPrefix:    "/",                 // URL prefix for Config.Static (default "/")
+    Env:             ".env",              // or "config.toml"
+    Ambient:         "config.toml",       // alias for Env
+    EnvFiles:        []string{".env", "config.toml"},
+    MaxBodyBytes:    10 << 20,            // default 10 MB
+    ReadTimeout:     5 * time.Second,
+    WriteTimeout:    10 * time.Second,
+    IdleTimeout:     60 * time.Second,
+    StrictRouting:   false,               // false strips trailing "/"
+    DisableBanner:   false,
+    ErrorHandler:    func(ctx *latte.Ctx, err error) {},
+    NotFoundHandler: func(ctx *latte.Ctx) {},
+})
+```
+
+## Routing API (`*App` and `*RouteGroup`)
+
+Supported methods:
+- `GET(path, handler) *Route`
+- `POST(path, handler) *Route`
+- `PUT(path, handler) *Route`
+- `DELETE(path, handler) *Route`
+- `PATCH(path, handler) *Route`
+- `OPTIONS(path, handler) *Route`
+- `HEAD(path, handler) *Route`
+- `WEBHOOK(path, handler) *Route` (registers `POST`)
+- `ANY(path, handler) []*Route` (GET, POST, PUT, DELETE, PATCH, OPTIONS, HEAD)
+- `Match(methods []string, path, handler) []*Route`
+- `Static(prefix, dir) *App`
+- `NotFound(handler) *App`
+- `Routes() []RouteInfo`
+
+Path syntax:
+- Static: `"/users/profile"` (highest priority)
+- Named parameter: `"/users/:id"`, `"/users/:id/posts/:pid"`
+- Catch-all wildcard: `"/files/*filepath"`
+
+Fluent `*Route` methods:
+- `route.Use(middlewares ...HandlerFunc) *Route`
+- `route.Name(name string) *Route`
+
+Groups & Scoped Middleware:
+```go
+app.Use(latte.Recover(), latte.Logger())
+
+app.With(authMiddleware).GET("/dashboard", dashboardHandler)
+
+api := app.Group("/api/v1", authMiddleware)
+api.GET("/users", listUsers)
+api.POST("/users", createUser).Use(auditMiddleware)
+```
+
+## Context API (`*latte.Ctx`)
+
+### Path Parameters
+- `ctx.Param(name string, defaultVal ...string) string`
+- `ctx.ParamOk(name string) (string, bool)`
+- `ctx.ParamInt(name string, defaultVal ...int) int`
+- `ctx.ParamIntOk(name string) (int, error)`
+- `ctx.ParamInt64(name string, defaultVal ...int64) int64`
+- `ctx.ParamFloat(name string, defaultVal ...float64) float64`
+- `ctx.ParamFloatOk(name string) (float64, error)`
+- `ctx.ParamBool(name string, defaultVal ...bool) bool`
+- `ctx.Params() map[string]string`
+
+### Query Parameters
+- `ctx.Query(name string, defaultVal ...string) string`
+- `ctx.QueryOk(name string) (string, bool)`
+- `ctx.QueryInt(name string, defaultVal ...int) int`
+- `ctx.QueryFloat(name string, defaultVal ...float64) float64`
+- `ctx.QueryBool(name string, defaultVal ...bool) bool`
+- `ctx.Queries() map[string]string`
+
+### Forms & File Uploads
+- `ctx.Form(name string, defaultVal ...string) string`
+- `ctx.FormInt(name string, defaultVal ...int) int`
+- `ctx.FormFloat(name string, defaultVal ...float64) float64`
+- `ctx.FormBool(name string, defaultVal ...bool) bool`
+- `ctx.FormFile(name string) *UploadedFile` (returns `nil` when missing)
+- `ctx.FormFileE(name string) (*UploadedFile, error)`
+- `ctx.FormFiles(name string) ([]*UploadedFile, error)`
+- `ctx.Move(dstDir string, file any, customName ...string) (string, error)` (sanitizes filename, creates `dstDir`, returns saved path)
+- `ctx.SaveFile(file any, dstPath string) error`
+
+`*UploadedFile` fields/methods: `.Filename`, `.Size`, `.Header`, `.Open()`, `.Ext()`, `.MIME()`.
+
+### Body & Struct Binding
+- `ctx.Body() []byte` (cached, bounded by `Config.MaxBodyBytes`)
+- `ctx.BodyString() string`
+- `ctx.Bind(dst any) error` (auto-detects JSON vs urlencoded/multipart form)
+- `ctx.BindJSON(dst any) error`
+- `ctx.BindForm(dst any) error` (uses `form` or `json` struct tags)
+
+### Responses (Chainable)
+- `ctx.Status(code int) *Ctx`
+- `ctx.SetHeader(key, value string) *Ctx`
+- `ctx.ContentType(ct string) *Ctx`
+- `ctx.SetCookie(cookie *http.Cookie) *Ctx`
+- `ctx.JSON(args ...any) error` — supports `ctx.JSON(data)`, `ctx.JSON(status, data)`, `ctx.Status(404).JSON(data)`
+- `ctx.Map(data Map, status ...int) error` — e.g. `ctx.Status(404).Map(latte.Map{"message": "not found"})`
+- `ctx.Send(args ...any) error` — smart sender (`string`, `[]byte`, `int`, `fmt.Stringer`, or JSON)
+- `ctx.Text(s string) error`
+- `ctx.String(format string, args ...any) error`
+- `ctx.HTML(html string) error`
+- `ctx.Render(name string, data ...any) error` — renders `"index"` or `"index.html"`
+- `ctx.SendStatus(code int) error`
+- `ctx.Redirect(targetURL string, status ...int) error`
+- `ctx.SendFile(filePath string) error`
+- `ctx.Download(filePath string, filename ...string) error`
+
+### Request Info, Locals & Config
+- `ctx.Method() string`, `ctx.Path() string`, `ctx.FullPath() string`, `ctx.StatusCode() int`
+- `ctx.Header(key string) string`, `ctx.Cookie(name string) string`
+- `ctx.IP() string`, `ctx.Host() string`, `ctx.UserAgent() string`, `ctx.IsAJAX() bool`
+- `ctx.Set(key string, val any)`, `ctx.Get(key string) any`, `ctx.GetString(key string) string`
+- `ctx.Context() context.Context`, `ctx.Request() *http.Request`, `ctx.Response() http.ResponseWriter`, `ctx.App() *App`
+- `ctx.Env(key string, defaultVal ...string) string`
+
+## Built-in Middlewares
+
+- `latte.Logger()` — logs method, path, status, latency, IP
+- `latte.Recover(onPanic ...func(*Ctx, any))` — recovers panics cleanly
+- `latte.CORS(cfg ...CORSConfig)` — handles CORS headers and `OPTIONS` preflight
+- `latte.RequestID(headerName ...string)` — injects `X-Request-ID` and `ctx.Set("request_id", id)`
+- `latte.SecureHeaders()` — adds `X-Content-Type-Options`, `X-Frame-Options`, `X-XSS-Protection`, `Referrer-Policy`
+- `latte.BasicAuth(validator func(user, pass string) bool, realm ...string)`
+- `latte.WebhookHMAC(secret string, headerName ...string)` — verifies HMAC-SHA256 (`X-Hub-Signature-256` default)
+- `latte.RateLimit(maxRequests int, window time.Duration)` — fixed-window per-IP limiter
+
+## Templates
+
+Built-in template functions: `upper`, `lower`, `trim`, `safeHTML`, `json`, `now`, `year`, `formatDate`.
+Templates are pre-compiled at startup and rendered into pooled buffers before writing to the response so template errors never emit partial HTML.
+
+## Config (`.env` & `.toml`)
+
+- `app.LoadConfig(path string) error`
+- `app.Env(key string, defaultVal ...string) string` (precedence: OS env -> loaded `.env`/`.toml` -> default)
+- `app.EnvInt(key string, defaultVal ...int) int`
+- `app.EnvFloat(key string, defaultVal ...float64) float64`
+- `app.EnvBool(key string, defaultVal ...bool) bool`
+- `app.BindConfig(dst any) error` (decodes loaded TOML into a struct)
+
+Nested TOML keys are flattened with dots and uppercase underscores (e.g. `[server] port = 8080` is accessible via `app.EnvInt("server.port")` and `app.EnvInt("SERVER_PORT")`).
+
+## Server Lifecycle
+
+- `app.Listen(":8080")` (or `app.Listen("8080")`)
+- `app.ListenTLS(":8443", "cert.pem", "key.pem")`
+- `app.ListenWithGracefulShutdown(":8080", 10*time.Second)`
+- `app.Shutdown(ctx)`
+- `app.ServeHTTP(w, r)` (`http.Handler` compatible for `httptest`)
+
+## Minimal Complete Example
+
+```go
+package main
+
+import (
+    "log"
+    "latte"
+)
+
+func main() {
+    app := latte.New(latte.Config{
+        View:   "views/*.html",
+        Static: "public/",
+        Env:    ".env",
+    })
+
+    app.Use(latte.Recover(), latte.Logger())
+
+    app.GET("/", func(ctx *latte.Ctx) {
+        _ = ctx.Render("index", latte.Map{"title": "Hello latte"})
+    })
+
+    app.GET("/users/:id", func(ctx *latte.Ctx) {
+        id, err := ctx.ParamIntOk("id")
+        if err != nil {
+            _ = ctx.Status(404).Map(latte.Map{"message": "user not found"})
+            return
+        }
+        _ = ctx.JSON(latte.Map{"id": id})
+    })
+
+    log.Fatal(app.ListenWithGracefulShutdown(app.Env("PORT", ":8080")))
+}
+```
